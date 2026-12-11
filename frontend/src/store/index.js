@@ -1,7 +1,6 @@
 import Vue from "vue"
 import Vuex from "vuex"
-import { numFreeEvents, upgradeDialogTypes } from "@/constants"
-import { get, isPremiumUser } from "@/utils"
+import { get } from "@/utils"
 import {
   createFolder,
   deleteFolder,
@@ -34,15 +33,6 @@ export default new Vuex.Store({
     signUpFormEnabled: false,
     daysOnlyEnabled: true,
     overlayAvailabilitiesEnabled: true,
-    enablePaywall: true,
-
-    // Experiments
-    pricingPageConversion: "control",
-
-    // Upgrade dialog
-    upgradeDialogVisible: false,
-    upgradeDialogType: null,
-    upgradeDialogData: null,
 
     // New dialog
     newDialogOptions: {
@@ -53,15 +43,7 @@ export default new Vuex.Store({
       folderId: null,
     },
   },
-  getters: {
-    isPremiumUser(state) {
-      // In self-hosted mode, all users are treated as premium
-      if (state.selfHostedMode) {
-        return true
-      }
-      return isPremiumUser(state.authUser)
-    },
-  },
+  getters: {},
   mutations: {
     setError(state, error) {
       state.error = error
@@ -96,12 +78,6 @@ export default new Vuex.Store({
     setOverlayAvailabilitiesEnabled(state, enabled) {
       state.overlayAvailabilitiesEnabled = enabled
     },
-    setPricingPageConversion(state, conversion) {
-      state.pricingPageConversion = conversion
-    },
-    setEnablePaywall(state, enabled) {
-      state.enablePaywall = enabled
-    },
     setSelfHostedMode(state, enabled) {
       state.selfHostedMode = enabled
     },
@@ -110,15 +86,6 @@ export default new Vuex.Store({
     },
     setConfigLoaded(state, loaded) {
       state.configLoaded = loaded
-    },
-    setUpgradeDialogVisible(state, visible) {
-      state.upgradeDialogVisible = visible
-    },
-    setUpgradeDialogType(state, type) {
-      state.upgradeDialogType = type
-    },
-    setUpgradeDialogData(state, data) {
-      state.upgradeDialogData = data
     },
 
     addFolder(state, folder) {
@@ -181,23 +148,7 @@ export default new Vuex.Store({
       commit("setAuthUser", authUser)
     },
 
-    createNew(
-      { state, getters, commit, dispatch },
-      { eventOnly = false, folderId = null }
-    ) {
-      // Skip paywall in self-hosted mode
-      if (
-        !state.selfHostedMode &&
-        state.enablePaywall &&
-        !getters.isPremiumUser &&
-        state.authUser?.numEventsCreated >= numFreeEvents
-      ) {
-        dispatch("showUpgradeDialog", {
-          type: upgradeDialogTypes.CREATE_EVENT,
-        })
-        return
-      }
-
+    createNew({ commit }, { eventOnly = false, folderId = null }) {
       commit("setNewDialogOptions", {
         show: true,
         contactsPayload: {},
@@ -289,32 +240,15 @@ export default new Vuex.Store({
       const authUser = await get("/user/profile")
       commit("setAuthUser", authUser)
     },
-    showUpgradeDialog({ commit }, { type, data = null }) {
-      commit("setUpgradeDialogVisible", true)
-      commit("setUpgradeDialogType", type)
-      commit("setUpgradeDialogData", data)
-    },
-    hideUpgradeDialog({ commit }) {
-      commit("setUpgradeDialogVisible", false)
-      commit("setUpgradeDialogType", null)
-      commit("setUpgradeDialogData", null)
-    },
     async fetchConfig({ commit }) {
       try {
         const config = await get("/config")
         commit("setSelfHostedMode", config.selfHostedMode)
         commit("setRequireAuthForEvents", config.requireAuthForEvents)
-        // Disable paywall in self-hosted mode
-        if (config.selfHostedMode) {
-          commit("setEnablePaywall", false)
-        }
       } catch (e) {
         // Fallback to env var
         const selfHosted = process.env.VUE_APP_SELF_HOSTED_MODE === "true"
         commit("setSelfHostedMode", selfHosted)
-        if (selfHosted) {
-          commit("setEnablePaywall", false)
-        }
       }
       commit("setConfigLoaded", true)
     },

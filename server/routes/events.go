@@ -35,9 +35,9 @@ func InitEvents(router *gin.RouterGroup) {
 	eventRouter.POST("", createEvent)
 	eventRouter.POST("/import", middleware.AuthRequired(), importEvent)
 	eventRouter.PUT("/:eventId", editEvent)
-	eventRouter.GET("/:eventId/ids", getEventIds)
-	eventRouter.GET("/:eventId", getEvent)
-	eventRouter.GET("/:eventId/responses", getResponses)
+	eventRouter.GET("/:eventId/ids", middleware.LimitEventLookupMisses(), getEventIds)
+	eventRouter.GET("/:eventId", middleware.LimitEventLookupMisses(), getEvent)
+	eventRouter.GET("/:eventId/responses", middleware.LimitEventLookupMisses(), getResponses)
 	eventRouter.POST("/:eventId/response", updateEventResponse)
 	eventRouter.DELETE("/:eventId/response", deleteEventResponse)
 	eventRouter.POST("/:eventId/rename-user", renameUser)
@@ -85,6 +85,7 @@ func createEvent(c *gin.Context) {
 		When2meetHref            *string  `json:"when2meetHref"`
 		CollectEmails            *bool    `json:"collectEmails"`
 		TimeIncrement            *int     `json:"timeIncrement"`
+		Timezone                 *string  `json:"timezone"`
 
 		// Only for availability groups
 		Attendees []string `json:"attendees"`
@@ -140,13 +141,14 @@ func createEvent(c *gin.Context) {
 		When2meetHref:            payload.When2meetHref,
 		CollectEmails:            payload.CollectEmails,
 		TimeIncrement:            payload.TimeIncrement,
+		Timezone:                 payload.Timezone,
 		Type:                     payload.Type,
 		SignUpResponses:          make(map[string]*models.SignUpResponse),
 		NumResponses:             &numResponses,
 	}
 
 	// Generate short id
-	shortId := db.GenerateShortEventId(event.Id)
+	shortId := db.GenerateShortEventId()
 	event.ShortId = &shortId
 
 	// Schedule reminder emails if remindees array is not empty
@@ -162,7 +164,7 @@ func createEvent(c *gin.Context) {
 		// Schedule email reminders for each of the remindees' emails
 		remindees := make([]models.Remindee, 0)
 		for _, email := range payload.Remindees {
-			taskIds := gcloud.CreateEmailTask(email, ownerName, payload.Name, event.GetId())
+			taskIds := gcloud.CreateEmailTask(email, ownerName, payload.Name, event.GetId(), listmonk.ReplyToForUser(user))
 			remindees = append(remindees, models.Remindee{
 				Email:     email,
 				TaskIds:   taskIds,
@@ -216,7 +218,7 @@ func createEvent(c *gin.Context) {
 					"ownerName": ownerName,
 					"groupName": event.Name,
 					"groupUrl":  fmt.Sprintf("%s/g/%s", utils.GetBaseUrl(), event.GetId()),
-				}, false)
+				}, false, listmonk.EmailOptions{ReplyTo: listmonk.ReplyToForUser(user)})
 				attendees = append(attendees, models.Attendee{Email: email, Declined: utils.FalsePtr(), EventId: event.Id})
 			}
 
@@ -280,6 +282,7 @@ func editEvent(c *gin.Context) {
 		Remindees                []string `json:"remindees"`
 		SendEmailAfterXResponses *int     `json:"sendEmailAfterXResponses"`
 		CollectEmails            *bool    `json:"collectEmails"`
+		Timezone                 *string  `json:"timezone"`
 
 		// Only for availability groups
 		Attendees []string `json:"attendees"`
@@ -330,19 +333,24 @@ func editEvent(c *gin.Context) {
 	event.SendEmailAfterXResponses = payload.SendEmailAfterXResponses
 	event.CollectEmails = payload.CollectEmails
 	event.Type = payload.Type
+	// Partial edits (e.g. description only) don't send a timezone, so keep the existing one
+	if payload.Timezone != nil {
+		event.Timezone = payload.Timezone
+	}
 
-	// Update remindees
-	if event.Type == models.DOW || event.Type == models.SPECIFIC_DATES {
+	// Update remindees. Partial edits (e.g. description only) don't send remindees, so leave them as is
+	if payload.Remindees != nil && (event.Type == models.DOW || event.Type == models.SPECIFIC_DATES) {
 		origRemindees := utils.Coalesce(event.Remindees)
 		updatedRemindees := make([]models.Remindee, 0)
 		added, removed, kept := utils.FindAddedRemovedKept(payload.Remindees, utils.Map(origRemindees, func(r models.Remindee) string { return r.Email }))
 
 		// Determine owner name
 		var ownerName string
+		var owner *models.User
 		if event.OwnerId == primitive.NilObjectID {
 			ownerName = "Somebody"
 		} else {
-			owner := db.GetUserById(event.OwnerId.Hex())
+			owner = db.GetUserById(event.OwnerId.Hex())
 			ownerName = owner.FirstName
 		}
 
@@ -352,7 +360,7 @@ func editEvent(c *gin.Context) {
 
 		for _, addedEmail := range added {
 			// Schedule email tasks
-			taskIds := gcloud.CreateEmailTask(addedEmail.Value, ownerName, event.Name, event.GetId())
+			taskIds := gcloud.CreateEmailTask(addedEmail.Value, ownerName, event.Name, event.GetId(), listmonk.ReplyToForUser(owner))
 			updatedRemindees = append(updatedRemindees, models.Remindee{
 				Email:     addedEmail.Value,
 				TaskIds:   taskIds,
@@ -370,8 +378,8 @@ func editEvent(c *gin.Context) {
 		event.Remindees = &updatedRemindees
 	}
 
-	// Update attendees
-	if event.Type == models.GROUP {
+	// Update attendees. Partial edits (e.g. description only) don't send attendees, so leave them as is
+	if payload.Attendees != nil && event.Type == models.GROUP {
 		origAttendees := db.GetAttendees(event.Id.Hex())
 		added, removed, kept := utils.FindAddedRemovedKept(payload.Attendees, utils.Map(origAttendees, func(a models.Attendee) string { return a.Email }))
 
@@ -422,7 +430,7 @@ func editEvent(c *gin.Context) {
 				"ownerName": ownerName,
 				"groupName": event.Name,
 				"groupUrl":  fmt.Sprintf("%s/g/%s", utils.GetBaseUrl(), event.GetId()),
-			}, false)
+			}, false, listmonk.EmailOptions{ReplyTo: listmonk.ReplyToForUser(owner)})
 			db.AttendeesCollection.InsertOne(context.Background(), models.Attendee{
 				Email:    addedEmail.Value,
 				Declined: utils.FalsePtr(),
@@ -441,7 +449,7 @@ func editEvent(c *gin.Context) {
 					"groupName": event.Name,
 					"groupUrl":  fmt.Sprintf("%s/g/%s", utils.GetBaseUrl(), event.GetId()),
 					"emails":    emails,
-				}, false)
+				}, false, listmonk.EmailOptions{ReplyTo: listmonk.ReplyToForUser(owner)})
 			}
 		}
 	}
@@ -1602,7 +1610,7 @@ func duplicateEvent(c *gin.Context) {
 	}
 
 	// Generate short id
-	shortId := db.GenerateShortEventId(event.Id)
+	shortId := db.GenerateShortEventId()
 	event.ShortId = &shortId
 
 	// Insert new event
@@ -1793,7 +1801,7 @@ func importEvent(c *gin.Context) {
 
 	// Create local event with new identity
 	newId := primitive.NewObjectID()
-	shortId := db.GenerateShortEventId(newId)
+	shortId := db.GenerateShortEventId()
 	numResponses := 0
 
 	remoteEvent.Id = newId
@@ -1898,7 +1906,7 @@ func shouldKeepGroupResponseUserEmails(event *models.Event, userSesh string, isO
 }
 
 // stripSensitiveUserFields removes fields from a User that should never be
-// exposed in the event page API response (calendar accounts, billing info, etc.).
+// exposed in the event page API response (calendar accounts, etc.).
 // Email is NOT stripped here as callers handle email visibility separately based
 // on the collectEmails setting and owner status.
 func stripSensitiveUserFields(user *models.User) {
@@ -1907,7 +1915,6 @@ func stripSensitiveUserFields(user *models.User) {
 	}
 	user.CalendarAccounts = nil
 	user.CalendarOptions = nil
-	user.StripeCustomerId = nil
 	user.PrimaryAccountKey = nil
 }
 
